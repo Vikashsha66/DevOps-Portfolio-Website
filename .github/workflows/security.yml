@@ -1,0 +1,234 @@
+
+name: FBSPL DevSecOps Security Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+
+  pull_request:
+    branches:
+      - main
+      - develop
+
+  schedule:
+    - cron: "0 2 * * 1"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+  pull-requests: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  # -----------------------------------------------
+  # 1. SONARQUBE - STATIC APPLICATION SECURITY TEST
+  # -----------------------------------------------
+  sonarqube:
+    name: SonarQube Code Analysis
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.qualitygate.wait=true
+
+  # -----------------------------------------------
+  # 2. OWASP DEPENDENCY CHECK - SCA
+  # -----------------------------------------------
+  owasp-dependency-check:
+    name: OWASP Dependency Vulnerability Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create Reports Directory
+        run: mkdir -p reports/dependency-check
+
+      - name: Run OWASP Dependency Check
+        env:
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          ARGS=(
+            --scan /src
+            --format ALL
+            --out /report
+            --project "$GITHUB_REPOSITORY"
+            --failOnCVSS 7
+          )
+
+          if [ -n "${NVD_API_KEY:-}" ]; then
+            ARGS+=(--nvdApiKey "$NVD_API_KEY")
+          fi
+
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/reports/dependency-check:/report" \
+            owasp/dependency-check:latest \
+            "${ARGS[@]}"
+
+      - name: Upload OWASP Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owasp-dependency-check-report
+          path: reports/dependency-check/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # -----------------------------------------------
+  # 3. TRIVY - FILESYSTEM AND IaC SCANNING
+  # -----------------------------------------------
+  trivy-filesystem:
+    name: Trivy Filesystem and IaC Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Trivy Filesystem Scan
+        uses: aquasecurity/trivy-action@0.35.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: "1"
+
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-filesystem-report
+          path: trivy-results.sarif
+          if-no-files-found: warn
+          retention-days: 30
+
+  # -----------------------------------------------
+  # 4. TRIVY - DOCKER IMAGE SECURITY SCANNING
+  # -----------------------------------------------
+  trivy-container:
+    name: Trivy Docker Image Scan
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: backend
+            context: ./backend
+
+          - service: frontend
+            context: ./frontend
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker Image
+        run: |
+          docker build \
+            -t fbspl-${{ matrix.service }}:${GITHUB_SHA} \
+            ${{ matrix.context }}
+
+      - name: Scan Docker Image
+        uses: aquasecurity/trivy-action@0.35.0
+        with:
+          image-ref: fbspl-${{ matrix.service }}:${{ github.sha }}
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+
+  # -----------------------------------------------
+  # 5. GITLEAKS - SECRET DETECTION
+  # -----------------------------------------------
+  gitleaks:
+    name: Gitleaks Secret Detection
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan for Exposed Secrets
+        uses: gitleaks/gitleaks-action@v2
+
+  # -----------------------------------------------
+  # 6. CODEQL - SOURCE CODE SECURITY ANALYSIS
+  # -----------------------------------------------
+  codeql:
+    name: CodeQL Security Analysis
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+
+      - name: Analyze Source Code
+        uses: github/codeql-action/analyze@v4
+
+  # -----------------------------------------------
+  # 7. OWASP ZAP - DYNAMIC APPLICATION SECURITY TEST
+  # -----------------------------------------------
+  owasp-zap:
+    name: OWASP ZAP DAST Scan
+    runs-on: ubuntu-latest
+    if: ${{ vars.STAGING_URL != '' }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: OWASP ZAP Baseline Scan
+        uses: zaproxy/action-baseline@v0.15.0
+        with:
+          target: ${{ vars.STAGING_URL }}
+          fail_action: false
+
+      - name: Upload ZAP Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owasp-zap-report
+          path: report_html.html
+          if-no-files-found: warn
+          retention-days: 30
